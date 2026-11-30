@@ -8,6 +8,7 @@
 #   ├── docker-compose.yml      <- the only compose file: app + nginx + pihole
 #   ├── mecademic_demo_app/     <- git clone (image build context)
 #   ├── demo_workspace/         <- the cell's workspace: new (git init) or cloned
+#   ├── kiosk/kiosk.sh          <- Firefox fullscreen at login (desktop installs)
 #   ├── nginx/default.conf
 #   └── pihole/etc-pihole/
 #
@@ -46,6 +47,12 @@ WIRED_IFACE=""
 PIHOLE_WEB_PORT="8080"   # Pi-hole admin UI (nginx owns port 80)
 APP_PORT="5000"          # demo app, reachable directly and through nginx on port 80
 PIHOLE_PASSWORD='Mecademic!'
+
+# Kiosk: on a GNOME desktop install, log the user in automatically (Xorg session)
+# and open the workspace's custom view fullscreen in Firefox at every boot. Falls
+# back to the main UI when the workspace has no custom view.
+KIOSK_ENABLE=true
+KIOSK_PATH="/view/"
 
 # Pi-hole DHCP server. Keep STATIC_IP outside this range, and turn the router's DHCP off.
 DHCP_START="192.168.0.200"
@@ -436,7 +443,180 @@ wait_for_pihole() {
 }
 wait_for_pihole
 
-echo "=== 9. Configuring Static IP on ${PRIMARY_IFACE} ==="
+echo "=== 9. Configuring the Firefox Kiosk ==="
+KIOSK_STATUS="disabled (KIOSK_ENABLE=false)"
+if ! $KIOSK_ENABLE; then
+  echo "Kiosk disabled in the configuration. Skipping."
+elif [ ! -d /etc/gdm3 ]; then
+  KIOSK_STATUS="skipped (no GNOME desktop / GDM on this machine)"
+  echo "No GDM desktop found. Skipping the kiosk."
+else
+  KIOSK_URL="http://localhost${KIOSK_PATH}"
+  KIOSK_FALLBACK_URL="http://localhost/"
+  KIOSK_DIR="${WS_DIR}/kiosk"
+
+  # The Xorg session is required: under Wayland, Firefox in kiosk/fullscreen shows a
+  # black screen and xdotool can't press F11. Ubuntu 25.10+ is phasing Xorg out.
+  if [ "$ID" = "ubuntu" ] && dpkg --compare-versions "${VERSION_ID:-0}" ge 25.10; then
+    echo "Warning: Ubuntu ${VERSION_ID} is phasing out the Xorg session. Use 24.04 LTS for the kiosk." >&2
+  fi
+  if ! ls /usr/share/xsessions/*.desktop &>/dev/null; then
+    echo "Warning: no Xorg session is installed. The kiosk needs 'Ubuntu on Xorg'." >&2
+  fi
+
+  apt-get install -y xdotool curl
+
+  FIREFOX_SNAP=false
+  if command -v snap &>/dev/null && snap list firefox &>/dev/null; then
+    FIREFOX_SNAP=true
+  elif ! command -v firefox &>/dev/null; then
+    if command -v snap &>/dev/null; then
+      snap install firefox
+      FIREFOX_SNAP=true
+    else
+      apt-get install -y firefox
+    fi
+  fi
+
+  if $FIREFOX_SNAP; then
+    # Snap confinement: the profile must live in ~/snap/firefox/common
+    KIOSK_PROFILE="${TARGET_HOME}/snap/firefox/common/kiosk-profile"
+    # No surprise Firefox updates during a demo (update by hand: sudo snap refresh firefox)
+    snap refresh --hold firefox || echo "Warning: could not hold Firefox snap updates." >&2
+  else
+    KIOSK_PROFILE="${TARGET_HOME}/.kiosk-firefox-profile"
+  fi
+
+  # 1. GDM: force Xorg and log the user in automatically
+  GDM_CONF=/etc/gdm3/custom.conf
+  [ -f "$GDM_CONF" ] || printf '[daemon]\n' > "$GDM_CONF"
+  cp -n "$GDM_CONF" "${GDM_CONF}.before-demo-setup"
+  sed -i -E '/^[[:space:]]*#?[[:space:]]*(WaylandEnable|AutomaticLoginEnable|AutomaticLogin)[[:space:]]*=/d' "$GDM_CONF"
+  if grep -q '^\[daemon\]' "$GDM_CONF"; then
+    sed -i "/^\[daemon\]/a WaylandEnable=false\nAutomaticLoginEnable=true\nAutomaticLogin=${TARGET_USER}" "$GDM_CONF"
+  else
+    printf '\n[daemon]\nWaylandEnable=false\nAutomaticLoginEnable=true\nAutomaticLogin=%s\n' "$TARGET_USER" >> "$GDM_CONF"
+  fi
+  echo "GDM: Xorg session and automatic login for ${TARGET_USER} (original kept in ${GDM_CONF}.before-demo-setup)"
+
+  # 2. Firefox profile: start page and no popups, banners or permission prompts
+  sudo -u "$TARGET_USER" mkdir -p "$KIOSK_PROFILE"
+  sudo -u "$TARGET_USER" tee "${KIOSK_PROFILE}/user.js" >/dev/null <<EOF
+// Managed by setup.bash: rerunning the setup rewrites this file.
+
+// Start page
+user_pref("browser.startup.homepage", "${KIOSK_URL}");
+user_pref("browser.startup.page", 1);
+
+// Fullscreen: no "Press Esc" message, no animation
+user_pref("full-screen-api.warning.timeout", 0);
+user_pref("full-screen-api.warning.delay", -1);
+user_pref("full-screen-api.transition-duration.enter", "0 0");
+user_pref("full-screen-api.transition-duration.leave", "0 0");
+
+// Block site permission requests
+user_pref("permissions.default.desktop-notification", 2);
+user_pref("permissions.default.geo", 2);
+user_pref("permissions.default.camera", 2);
+user_pref("permissions.default.microphone", 2);
+user_pref("permissions.default.xr", 2);
+user_pref("dom.webnotifications.enabled", false);
+user_pref("dom.push.enabled", false);
+
+// No Firefox popups or banners
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("browser.tabs.warnOnClose", false);
+user_pref("browser.tabs.warnOnCloseOtherTabs", false);
+user_pref("browser.warnOnQuit", false);
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("datareporting.healthreport.uploadEnabled", false);
+user_pref("toolkit.telemetry.enabled", false);
+user_pref("browser.crashReports.unsubmittedCheck.autoSubmit2", false);
+user_pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons", false);
+user_pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features", false);
+user_pref("messaging-system.rsexperimentloader.enabled", false);
+user_pref("app.shield.optoutstudies.enabled", false);
+user_pref("browser.translations.automaticallyPopup", false);
+user_pref("browser.translations.enable", false);
+
+// Passwords, forms, downloads
+user_pref("signon.rememberSignons", false);
+user_pref("extensions.formautofill.addresses.enabled", false);
+user_pref("extensions.formautofill.creditCards.enabled", false);
+user_pref("browser.download.alwaysOpenPanel", false);
+
+// Media (autoplay allowed: 0; use 5 to block)
+user_pref("media.eme.enabled", false);
+user_pref("media.autoplay.default", 0);
+EOF
+
+  # 3. Launch script, run at every login inside the graphical session
+  sudo -u "$TARGET_USER" mkdir -p "$KIOSK_DIR"
+  {
+    echo '#!/bin/bash'
+    echo '# Managed by setup.bash: opens the demo fullscreen in Firefox at login.'
+    printf 'KIOSK_URL=%q\nFALLBACK_URL=%q\nPROFILE_DIR=%q\n' "$KIOSK_URL" "$KIOSK_FALLBACK_URL" "$KIOSK_PROFILE"
+    cat <<'EOF'
+F11_DELAY=3   # seconds between the window appearing and F11; raise it if the page loads slowly
+
+LOG="$HOME/.cache/demo-kiosk.log"
+mkdir -p "$(dirname "$LOG")"
+exec >>"$LOG" 2>&1
+echo "=== $(date '+%F %T') kiosk start (session: ${XDG_SESSION_TYPE:-unknown}) ==="
+[ "${XDG_SESSION_TYPE:-}" = "x11" ] || echo "Warning: not an Xorg session. Expect a black screen and no F11."
+
+# Session settings: no notification banners, no screen blanking, lock or sleep
+gsettings set org.gnome.desktop.notifications show-banners false || true
+gsettings set org.gnome.desktop.session idle-delay 0 || true
+gsettings set org.gnome.desktop.screensaver lock-enabled false || true
+gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' || true
+gsettings set com.ubuntu.update-notifier no-show-notifications true 2>/dev/null || true
+
+# Wait for the app (up to 3 minutes after boot). 200 = custom view ready.
+# 404 = the app is up but the workspace has no custom view: show the main UI.
+URL="$FALLBACK_URL"
+for _ in $(seq 1 90); do
+  code=$(curl -s -o /dev/null --max-time 3 -w '%{http_code}' "$KIOSK_URL")
+  if [ "$code" = "200" ]; then URL="$KIOSK_URL"; break; fi
+  if [ "$code" = "404" ]; then echo "No custom view in the workspace, opening the main UI."; break; fi
+  sleep 2
+done
+echo "Opening ${URL}"
+
+firefox --new-instance --profile "$PROFILE_DIR" "$URL" &
+FF_PID=$!
+
+WID=$(timeout 60 xdotool search --sync --onlyvisible --class firefox | head -n 1)
+if [ -n "$WID" ]; then
+  sleep "$F11_DELAY"
+  xdotool windowactivate --sync "$WID" key F11
+else
+  echo "Firefox window not found, fullscreen not applied."
+fi
+
+wait "$FF_PID"
+EOF
+  } | sudo -u "$TARGET_USER" tee "${KIOSK_DIR}/kiosk.sh" >/dev/null
+  chmod +x "${KIOSK_DIR}/kiosk.sh"
+
+  # GNOME autostart (systemd, cron or SSH have no access to the display)
+  sudo -u "$TARGET_USER" mkdir -p "${TARGET_HOME}/.config/autostart"
+  sudo -u "$TARGET_USER" tee "${TARGET_HOME}/.config/autostart/demo-kiosk.desktop" >/dev/null <<EOF
+[Desktop Entry]
+Type=Application
+Name=Demo kiosk
+Exec=${KIOSK_DIR}/kiosk.sh
+X-GNOME-Autostart-enabled=true
+EOF
+
+  KIOSK_STATUS="Firefox opens ${KIOSK_URL} fullscreen at login. REBOOT to start it."
+  echo "Kiosk ready: ${KIOSK_URL} (main UI if the workspace has no custom view)."
+fi
+
+echo "=== 10. Configuring Static IP on ${PRIMARY_IFACE} ==="
 NM_MANAGED=false
 if systemctl is-active --quiet NetworkManager 2>/dev/null \
    && nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -q "^${PRIMARY_IFACE}:" \
@@ -506,7 +686,7 @@ echo "Restarting Pi-hole on the new address..."
 docker restart pihole >/dev/null
 wait_for_pihole
 
-echo "=== 10. Verifying ==="
+echo "=== 11. Verifying ==="
 for d in "${CUSTOM_DOMAINS[@]}"; do
   echo "Local record ${d}: $(dig +short @127.0.0.1 "$d" || true)"
 done
@@ -528,6 +708,7 @@ if $WORKSPACE_NEEDS_REMOTE; then
   echo "      git add -A && git commit -m \"Initial demo workspace\""
   echo "      git push -u origin main"
 fi
+echo "- Kiosk:          ${KIOSK_STATUS}"
 echo "- Compose file:   ${COMPOSE_FILE}"
 echo "- Log out and back in for ${TARGET_USER} to use docker without sudo."
 echo "=========================================================="

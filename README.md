@@ -1,6 +1,6 @@
 # Mecademic demo cell setup
 
-`setup.bash` turns a fresh Ubuntu or Debian machine into a self-contained demo cell. It installs Docker and starts three containers from a single compose file: the [Mecademic demo app](https://github.com/maximeriera/mecademic_demo_app), an nginx reverse proxy in front of it, and Pi-hole. Pi-hole is the network's DNS and DHCP server, so any laptop or tablet plugged into the demo network can open the app at `http://mecademo.link`. The script then gives the machine a static IP on its first wired interface.
+`setup.bash` turns a fresh Ubuntu or Debian machine into a self-contained demo cell. It installs Docker and starts three containers from a single compose file: the [Mecademic demo app](https://github.com/maximeriera/mecademic_demo_app), an nginx reverse proxy in front of it, and Pi-hole. Pi-hole is the network's DNS and DHCP server, so any laptop or tablet plugged into the demo network can open the app at `http://mecademo.link`. On a desktop install, the machine also boots straight into a fullscreen Firefox showing the workspace's custom view. The script then gives the machine a static IP on its first wired interface.
 
 ## Before you start
 
@@ -10,6 +10,7 @@
 | A wired Ethernet port on the `192.168.0.x` demo network, with the router at `192.168.0.1` | The script configures the first wired interface. Wi-Fi is never touched. |
 | Internet access during setup | It downloads Docker, the app, the container images and, if you choose so, your workspace repository. |
 | A user account with `sudo` | Everything is installed for the user who runs `sudo`. |
+| For the kiosk screen: Ubuntu **24.04 LTS desktop** (GNOME) | The kiosk needs the "Ubuntu on Xorg" session, which Ubuntu 25.10 and later are phasing out. On a server install without a desktop, the kiosk step is skipped. |
 | The router's **DHCP server turned off** | Pi-hole becomes the DHCP server. Two DHCP servers on one network hand out conflicting leases. |
 | GitHub access, for an existing workspace | Your SSH key, or a personal access token for a private HTTPS repository. |
 
@@ -31,7 +32,7 @@ Is this a new demo workspace? [Y/n]
 
 Answer **y** to start a new workspace from the app's template, or **n** to clone an existing one. In that case it asks for the workspace's GitHub URL. See [The demo workspace](#the-demo-workspace) for details.
 
-When it finishes, it prints a summary and checks that DNS and the app answer. Log out and back in once so your user can run `docker` without `sudo`.
+When it finishes, it prints a summary and checks that DNS and the app answer. **Reboot** to start the kiosk screen; this also lets your user run `docker` without `sudo`.
 
 ## What you get
 
@@ -42,6 +43,7 @@ When it finishes, it prints a summary and checks that DNS and the app answer. Lo
 | Pi-hole admin | `http://192.168.0.50:8080/admin` | Password: `Mecademic!` |
 | DNS | `192.168.0.50` | `mecademo.link`, `meca.demo` and `mecademo.app` resolve to `192.168.0.50` |
 | DHCP | leases `192.168.0.200` to `192.168.0.254` | Gateway `192.168.0.1`, DNS `192.168.0.50` |
+| Kiosk screen | Firefox fullscreen on `http://localhost/view/` | Starts at every boot on the demo machine's own screen |
 
 `mecademo.app` resolves correctly but **does not open in a browser over plain HTTP**. `.app` is a real top-level domain, and Chrome, Firefox and Safari force HTTPS on every `.app` address. Use `mecademo.link` or `meca.demo` for the demo.
 
@@ -56,6 +58,7 @@ Everything lives in the home folder of the user who ran `sudo`:
 │   └── logs/                app and device logs
 ├── demo_workspace/          the cell's workspace: config.yaml and task modules
 │   └── backups/             robot backups made from the app (not committed to git)
+├── kiosk/kiosk.sh           opens Firefox fullscreen at login (desktop installs)
 ├── nginx/default.conf       reverse proxy to the app
 └── pihole/etc-pihole/       Pi-hole data
 ```
@@ -98,6 +101,8 @@ The settings sit at the top of `setup.bash`. Edit them before running it.
 | `APP_PORT` | `5000` | App port |
 | `PIHOLE_PASSWORD` | `Mecademic!` | Pi-hole admin password |
 | `DHCP_START`, `DHCP_END` | `192.168.0.200`, `192.168.0.254` | DHCP lease range; keep the static IP outside it |
+| `KIOSK_ENABLE` | `true` | Set up the fullscreen Firefox at boot; `false` to skip it |
+| `KIOSK_PATH` | `/view/` | Page the kiosk opens; `/` for the app's main UI |
 
 For an unattended install, preset `WORKSPACE_MODE` (and `WORKSPACE_REPO_URL` for `existing`). Otherwise the script stops when it has no terminal to ask on.
 
@@ -113,12 +118,31 @@ Pi-hole's password, local DNS records, upstream DNS and DHCP settings come from 
 6. Creates or clones `~/demo_ws/demo_workspace`.
 7. Writes the nginx configuration and `docker-compose.yml`.
 8. Builds the app image and starts the three containers, then waits for Pi-hole to answer.
-9. Applies the static IP and restarts Pi-hole so its DHCP server starts on the new address:
+9. Sets up the kiosk screen, if the machine has a GNOME desktop (see [The kiosk screen](#the-kiosk-screen)).
+10. Applies the static IP and restarts Pi-hole so its DHCP server starts on the new address:
    - With NetworkManager (desktop installs), it adds a high-priority connection profile `demo-static-<interface>`.
    - Otherwise, it writes `/etc/netplan/99-demo-static.yaml`, backs up the previous netplan files to `/root/netplan-backup-<date>/` and stops cloud-init from rewriting the network configuration.
-10. Checks the local DNS records, internet resolution and the app.
+11. Checks the local DNS records, internet resolution and the app.
 
 The script can be run again safely. It never overwrites an existing app clone, workspace or Pi-hole data, and it replaces its own network configuration rather than adding a second one.
+
+## The kiosk screen
+
+On a GNOME desktop, the demo machine boots straight into Firefox, fullscreen, on the workspace's custom view at `http://localhost/view/`. If the workspace has no custom view, it opens the app's main UI instead. To set it up, the script:
+
+- Switches GDM to the Xorg session and logs the user in automatically, in `/etc/gdm3/custom.conf`. The original file is kept as `custom.conf.before-demo-setup`. Under Wayland, Firefox in fullscreen kiosk mode shows a black screen.
+- Creates a dedicated Firefox profile with no popups, banners, permission prompts or "Press Esc" message. With the Firefox snap, it lives in `~/snap/firefox/common/kiosk-profile`, because of snap confinement. The script also holds Firefox snap updates, so Firefox doesn't change during a demo. Update it by hand with `sudo snap refresh firefox`.
+- Adds `~/demo_ws/kiosk/kiosk.sh` to the GNOME autostart (`~/.config/autostart/demo-kiosk.desktop`).
+
+At each login, `kiosk.sh` turns off notification banners, screen blanking, screen lock and sleep, and waits up to three minutes for the app to answer. It then opens Firefox and presses F11 with `xdotool`. Its log is `~/.cache/demo-kiosk.log`.
+
+The fullscreen is not locked: F11 leaves it, Ctrl+L and Ctrl+T still open the address bar and new tabs, and Alt+F4 closes Firefox. To bring the kiosk back, run `~/demo_ws/kiosk/kiosk.sh` from a terminal on the machine, or log out and back in. It can't be started over SSH, which has no access to the screen.
+
+To turn the kiosk off, delete `~/.config/autostart/demo-kiosk.desktop`. To also bring back the login screen and Wayland, restore the original GDM file and reboot:
+
+```bash
+sudo cp /etc/gdm3/custom.conf.before-demo-setup /etc/gdm3/custom.conf
+```
 
 ## Day-to-day use
 
@@ -156,6 +180,8 @@ cd ~/demo_ws && docker compose pull pihole && docker compose up -d pihole
 
 **I lost the SSH connection during setup.** That's expected when the IP changes. Reconnect to `192.168.0.50`. If the script was not in `tmux`, it stopped there: run it again to finish the last steps.
 
+**The kiosk shows a black screen, or Firefox isn't fullscreen.** Open a terminal on the machine and run `echo $XDG_SESSION_TYPE`. It must print `x11`; if it prints `wayland`, check `/etc/gdm3/custom.conf` and reboot. If the page appears but F11 is pressed too early, raise `F11_DELAY` at the top of `~/demo_ws/kiosk/kiosk.sh`. Rerunning the setup rewrites that file, so make the same change in `setup.bash`. The log is `~/.cache/demo-kiosk.log`.
+
 **Undo the network changes.**
 
 With NetworkManager:
@@ -183,4 +209,6 @@ sudo ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 
 ## Security notes
 
-The Pi-hole password is stored in plain text in `setup.bash` and `docker-compose.yml`. Change it if the demo machine goes on a network you don't control. Pi-hole also answers DNS queries from any network the machine is connected to, which is fine on an isolated demo network but not on a shared one.
+The Pi-hole password is stored in plain text in `setup.bash` and `docker-compose.yml`. Change it if the demo machine goes on a network you don't control.
+
+With the kiosk, the machine logs in automatically without a password and its screen never locks. Anyone with physical access to it has the user's session, including `sudo` if they know the password and `docker` without one. Pi-hole also answers DNS queries from any network the machine is connected to, which is fine on an isolated demo network but not on a shared one.
